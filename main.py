@@ -34,7 +34,8 @@ from datetime import datetime, timezone
 from typing import Optional, Literal
 
 import httpx
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------
@@ -65,11 +66,7 @@ INTERNAL_AUTH_SECRET = load_required_env("INTERNAL_AUTH_SECRET")
 
 INGEST_ENDPOINT = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/auctions"
 
-genai.configure(api_key=GEMINI_API_KEY)
-client = genai.GenerativeModel(
-    model_name="gemini-1.5-flash",
-    generation_config=genai.GenerationConfig(response_mime_type="application/json"),
-)
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 # ---------------------------------------------------------------
@@ -181,7 +178,14 @@ def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
         f"return null rather than guessing.\n\nReturn JSON matching this schema: "
         f"{json.dumps(ParsedAuctionNotice.model_json_schema())}\n\nNotice:\n{raw_text}"
     )
-    response = client.generate_content(prompt)
+    response = client.models.generate_content(
+        model="gemini-2.0-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ParsedAuctionNotice,
+        ),
+    )
     return ParsedAuctionNotice.model_validate_json(response.text)
 
 
