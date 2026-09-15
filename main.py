@@ -34,8 +34,8 @@ from datetime import datetime, timezone
 from typing import Optional, Literal
 
 import httpx
+import google.generativeai as genai
 from pydantic import BaseModel, Field
-from openai import OpenAI
 
 # ---------------------------------------------------------------
 # LOGGING
@@ -59,14 +59,17 @@ def load_required_env(name: str) -> str:
     return value
 
 
-OPENAI_API_KEY = load_required_env("OPENAI_API_KEY")           # e.g. YOUR_OPENAI_API_KEY
-SPRING_BACKEND_URL = load_required_env("SPRING_BACKEND_URL")   # e.g. https://YOUR_RENDER_BACKEND.onrender.com
-INTERNAL_AUTH_SECRET = load_required_env("INTERNAL_AUTH_SECRET")  # shared secret, also set on the Java service
+GEMINI_API_KEY = load_required_env("GEMINI_API_KEY")
+SPRING_BACKEND_URL = load_required_env("SPRING_BACKEND_URL")
+INTERNAL_AUTH_SECRET = load_required_env("INTERNAL_AUTH_SECRET")
 
-CHAT_MODEL = "gpt-4o-2024-08-06"  # supports structured outputs
 INGEST_ENDPOINT = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/auctions"
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+genai.configure(api_key=GEMINI_API_KEY)
+client = genai.GenerativeModel(
+    model_name="gemini-1.5-flash",
+    generation_config=genai.GenerationConfig(response_mime_type="application/json"),
+)
 
 
 # ---------------------------------------------------------------
@@ -169,28 +172,17 @@ DEFAULT_MARKET_RATE_PER_SQFT = 20000  # fallback for unmapped localities
 # 4. PARSE RAW TEXT WITH OPENAI STRUCTURED OUTPUTS
 # ---------------------------------------------------------------
 def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
-    logger.info("Parsing raw auction notice via OpenAI structured outputs...")
-    completion = client.beta.chat.completions.parse(
-        model=CHAT_MODEL,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are a real-estate legal document parser specializing in Indian bank "
-                    "SARFAESI e-auction notices for Mumbai properties. Extract structured data "
-                    "precisely. Convert all dates to ISO-8601. Normalize the locality name and "
-                    "classify the correct Mumbai submarket. If a value is genuinely absent, "
-                    "return null rather than guessing."
-                ),
-            },
-            {"role": "user", "content": raw_text},
-        ],
-        response_format=ParsedAuctionNotice,
+    logger.info("Parsing raw auction notice via Gemini structured outputs...")
+    prompt = (
+        "You are a real-estate legal document parser specializing in Indian bank "
+        "SARFAESI e-auction notices for Mumbai properties. Extract structured data "
+        "precisely. Convert all dates to ISO-8601. Normalize the locality name and "
+        "classify the correct Mumbai submarket. If a value is genuinely absent, "
+        f"return null rather than guessing.\n\nReturn JSON matching this schema: "
+        f"{json.dumps(ParsedAuctionNotice.model_json_schema())}\n\nNotice:\n{raw_text}"
     )
-    parsed = completion.choices[0].message.parsed
-    if parsed is None:
-        raise ValueError("OpenAI structured output parsing returned no result")
-    return parsed
+    response = client.generate_content(prompt)
+    return ParsedAuctionNotice.model_validate_json(response.text)
 
 
 # ---------------------------------------------------------------
