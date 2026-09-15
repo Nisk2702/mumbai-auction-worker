@@ -294,5 +294,26 @@ def main() -> int:
         return 1
 
 
+# ---------------------------------------------------------------
+# HTTP SERVER — triggered externally (GitHub Actions / cron-job.org)
+# ---------------------------------------------------------------
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+
+@app.route("/run", methods=["POST"])
+def run_pipeline():
+    exit_code = main()
+    status = "ok" if exit_code == 0 else "error"
+    return jsonify({"status": status}), 200 if exit_code == 0 else 500
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok"}), 200
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    port = int(os.getenv("PORT", 8000))
+    app.run(host="0.0.0.0", port=port)
