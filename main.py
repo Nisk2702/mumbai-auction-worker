@@ -169,6 +169,7 @@ DEFAULT_MARKET_RATE_PER_SQFT = 20000  # fallback for unmapped localities
 # 4. PARSE RAW TEXT WITH OPENAI STRUCTURED OUTPUTS
 # ---------------------------------------------------------------
 def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
+    import time
     logger.info("Parsing raw auction notice via Gemini structured outputs...")
     prompt = (
         "You are a real-estate legal document parser specializing in Indian bank "
@@ -178,15 +179,23 @@ def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
         f"return null rather than guessing.\n\nReturn JSON matching this schema: "
         f"{json.dumps(ParsedAuctionNotice.model_json_schema())}\n\nNotice:\n{raw_text}"
     )
-    response = client.models.generate_content(
-        model="gemini-3.6-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ParsedAuctionNotice,
-        ),
-    )
-    return ParsedAuctionNotice.model_validate_json(response.text)
+    for attempt in range(4):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ParsedAuctionNotice,
+                ),
+            )
+            return ParsedAuctionNotice.model_validate_json(response.text)
+        except Exception as e:
+            if attempt == 3:
+                raise
+            wait = 2 ** attempt
+            logger.warning(f"Gemini attempt {attempt + 1} failed ({e}), retrying in {wait}s...")
+            time.sleep(wait)
 
 
 # ---------------------------------------------------------------
