@@ -182,7 +182,7 @@ def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
     for attempt in range(4):
         try:
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.6-flash",
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -267,7 +267,12 @@ def post_to_backend(parsed: ParsedAuctionNotice, ai_insights: dict) -> httpx.Res
     }
 
     logger.info(f"POSTing structured payload to {INGEST_ENDPOINT} ...")
-    with httpx.Client(timeout=30.0) as http_client:
+    with httpx.Client(timeout=500.0) as http_client:
+        # wake up Render free tier before sending payload
+        try:
+            http_client.get(f"{SPRING_BACKEND_URL.rstrip('/')}/actuator/health", timeout=60.0)
+        except Exception:
+            pass
         response = http_client.post(INGEST_ENDPOINT, headers=headers, content=json.dumps(payload))
     return response
 
