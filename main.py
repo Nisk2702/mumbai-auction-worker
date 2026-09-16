@@ -245,19 +245,19 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
 # ---------------------------------------------------------------
 # 6. POST STRUCTURED PAYLOAD TO SPRING BOOT BACKEND
 # ---------------------------------------------------------------
-def post_to_backend(parsed: ParsedAuctionNotice, ai_insights: dict) -> httpx.Response:
+def post_to_backend(parsed: Optional[ParsedAuctionNotice], ai_insights: dict) -> httpx.Response:
     payload = {
-        "locality": parsed.locality,
-        "submarket": parsed.submarket,
-        "bankName": parsed.bank_name,
-        "reservePrice": parsed.reserve_price,
-        "carpetArea": parsed.carpet_area,
-        "auctionDate": parsed.auction_date,
-        "rawNoticeUrl": parsed.raw_notice_url,
-        "propertyType": parsed.property_type,
-        "reraRegistered": parsed.rera_registered,
-        "reraNumber": parsed.rera_number,
-        "legalEncumbrances": parsed.legal_encumbrances,
+        "locality": parsed.locality if parsed else None,
+        "submarket": parsed.submarket if parsed else None,
+        "bankName": parsed.bank_name if parsed else None,
+        "reservePrice": parsed.reserve_price if parsed else None,
+        "carpetArea": parsed.carpet_area if parsed else None,
+        "auctionDate": parsed.auction_date if parsed else None,
+        "rawNoticeUrl": parsed.raw_notice_url if parsed else None,
+        "propertyType": parsed.property_type if parsed else None,
+        "reraRegistered": parsed.rera_registered if parsed else None,
+        "reraNumber": parsed.rera_number if parsed else None,
+        "legalEncumbrances": parsed.legal_encumbrances if parsed else None,
         "aiInsights": ai_insights,
     }
 
@@ -284,11 +284,15 @@ def main() -> int:
     logger.info("Starting Mumbai auctions ingestion cron run...")
 
     try:
-        parsed = parse_auction_notice(RAW_AUCTION_NOTICE_TEXT)
-        logger.info(f"Parsed notice: {parsed.model_dump_json()}")
-
-        ai_insights = compute_ai_insights(parsed)
-        logger.info(f"Computed AI insights: {json.dumps(ai_insights)}")
+        try:
+            parsed = parse_auction_notice(RAW_AUCTION_NOTICE_TEXT)
+            logger.info(f"Parsed notice: {parsed.model_dump_json()}")
+            ai_insights = compute_ai_insights(parsed)
+            logger.info(f"Computed AI insights: {json.dumps(ai_insights)}")
+        except Exception as ai_exc:
+            logger.warning(f"AI parsing failed, storing raw fallback: {ai_exc}")
+            parsed = None
+            ai_insights = {"error": str(ai_exc), "rawText": RAW_AUCTION_NOTICE_TEXT[:500]}
 
         response = post_to_backend(parsed, ai_insights)
 
