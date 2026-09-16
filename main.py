@@ -34,6 +34,10 @@ from datetime import datetime, timezone
 from typing import Optional, Literal
 
 import httpx
+from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
+from dotenv import load_dotenv
+load_dotenv()
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -69,56 +73,85 @@ INGEST_ENDPOINT = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/auctions"
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
+IBAPI_URL = "https://ibapi.in/sale_info_home.aspx"
+
+
 # ---------------------------------------------------------------
-# 1. MOCK RAW SOURCE DATA
-#    A realistic, messy public SARFAESI e-auction notice — the kind
-#    scraped from a bank website / newspaper PDF / OCR pipeline.
+# 1. IBAPI.IN SCRAPER — Playwright drives the ASP.NET form
 # ---------------------------------------------------------------
-RAW_AUCTION_NOTICE_TEXT = """
-STATE BANK OF INDIA
-STRESSED ASSETS RECOVERY BRANCH, MUMBAI
-E-AUCTION SALE NOTICE FOR SALE OF IMMOVABLE PROPERTY
-(Under SARFAESI Act 2002, read with Rule 8 & 9 of the Security Interest
-(Enforcement) Rules, 2002)
+def fetch_auction_notices(max_listings: int = 10) -> list[dict]:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
+        page = context.new_page()
 
-Notice is hereby given to the public in general and in particular to the
-Borrower(s) and Guarantor(s) that the below described immovable property
-mortgaged to State Bank of India, will be sold by way of e-auction on
-"AS IS WHERE IS, AS IS WHAT IS AND WITHOUT RECOURSE BASIS" for realization
-of Bank's dues from M/s Lakeview Exports Pvt Ltd & Ors.
+        page.goto("https://ibapi.in", wait_until="load", timeout=60000)
+        page.wait_for_timeout(2000)
+        page.evaluate("document.getElementById('form_search').submit()")
+        page.wait_for_url("**/sale_info_home.aspx", timeout=30000)
+        page.wait_for_load_state("load")
+        page.wait_for_timeout(2000)
 
-DESCRIPTION OF THE IMMOVABLE PROPERTY:
-Flat No. 704, 7th Floor, "Hiranandani Meadows", Near Powai Lake,
-Powai, Mumbai - 400076. Carpet Area admeasuring approx. 910 sq.ft.
-(RERA carpet area). The said building is registered with MahaRERA
-bearing registration No. P51800019822. The unit is presently locked
-and possession is with the bank under symbolic possession dated
-02-Jan-2026. There is a pending dispute regarding an unpaid society
-maintenance lien of approx. Rs. 3,80,000/- - bidders are advised to
-conduct independent legal and financial due diligence before bidding.
+        state_dd = page.locator("#DropDownList_State").first
+        state_dd.wait_for(state="visible", timeout=15000)
+        with page.expect_response(lambda r: r.request.method == "POST"):
+            state_dd.select_option(label="MAHARASHTRA")
+        page.wait_for_timeout(2000)
 
-Reserve Price: Rs. 2,15,00,000/- (Rupees Two Crore Fifteen Lakh Only)
-EMD (Earnest Money Deposit): Rs. 21,50,000/- (10% of reserve price)
-Bid Increment Amount: Rs. 2,00,000/-
+        page.wait_for_function("document.querySelector('#DropDownList_District').options.length > 1", timeout=15000)
+        with page.expect_response(lambda r: r.request.method == "POST"):
+            page.locator("#DropDownList_District").select_option(label="MUMBAI")
+        page.wait_for_timeout(2000)
 
-Date of e-Auction: 12th December 2026, between 11:00 AM to 1:00 PM (with
-unlimited extension of 5 minutes each)
-Last date for submission of EMD & KYC documents: 8th December 2026, 5:00 PM
-Date of Inspection of property: 3rd & 4th December 2026, 11 AM to 4 PM
-(prior appointment mandatory)
+        page.locator("#chk_term").check()
+        page.wait_for_timeout(500)
+        page.locator("#Button_search").click()
+        page.wait_for_selector("table, .table-responsive", timeout=20000)
+        page.wait_for_timeout(2000)
 
-For any queries, contact: Mr. Suresh Nair, Chief Manager (Recovery),
-SBI SARB Mumbai, Contact No: 022-6XXXXXXX
+        data_rows = page.locator("table").nth(6).locator("tr").all()
+        logger.info(f"Fetched {len(data_rows) - 1} listings from ibapi.in")
 
-Authorized Officer, State Bank of India
-"""
+        listings = []
+        for row in data_rows[1:max_listings + 1]:
+            cells = [td.inner_text().strip() for td in row.locator("td").all()]
+            if len(cells) < 5:
+                continue
+            text = (
+                f"Property ID: {cells[0]}\n"
+                f"Bank Name: {cells[1]}\n"
+                f"Property Type: {cells[2]}\n"
+                f"Reserve Price (Rs): {cells[3]}\n"
+                f"EMD (Rs): {cells[4]}\n"
+                f"EMD Last Date: {cells[5] if len(cells) > 5 else ''}\n"
+                f"Auction Start Date: {cells[6] if len(cells) > 6 else ''}\n"
+                f"Auction End Date: {cells[7] if len(cells) > 7 else ''}\n"
+                f"State: {cells[8] if len(cells) > 8 else ''}\n"
+                f"District: {cells[9] if len(cells) > 9 else ''}\n"
+                f"City: {cells[10] if len(cells) > 10 else ''}\n"
+            )
+            link = row.locator("a").first
+            href = link.get_attribute("href") if link.count() > 0 else None
+            url = ("https://ibapi.in/" + href.lstrip("./")) if href else IBAPI_URL
+            listings.append({"raw_text": text, "source_url": url})
+
+        browser.close()
+    return listings
+
+
+def listing_to_text(listing: dict) -> tuple[str, str]:
+    return listing["raw_text"], listing["source_url"]
 
 
 # ---------------------------------------------------------------
 # 2. STRICT PYDANTIC SCHEMA — mirrors the Java AuctionIngestRequest DTO
 # ---------------------------------------------------------------
 class ParsedAuctionNotice(BaseModel):
-    locality: str = Field(description="Mumbai locality/neighbourhood, e.g. 'Powai'")
+    property_id: Optional[str] = Field(default=None, description="Unique property ID e.g. BARB00622020004")
+    locality: str = Field(description="City/locality of the property e.g. 'Kandivali East'")
     submarket: Literal["SOUTH_MUMBAI", "WESTERN_SUBURBS", "CENTRAL_MUMBAI"] = Field(
         description=(
             "Classify into exactly one of these three Mumbai regions. "
@@ -127,21 +160,17 @@ class ParsedAuctionNotice(BaseModel):
             "CENTRAL_MUMBAI = Dadar/Parel/Chembur/Kurla/Thane corridor."
         )
     )
-    bank_name: str = Field(description="Name of the bank issuing the auction notice")
+    bank_name: str = Field(description="Name of the bank e.g. 'BANK OF BARODA'")
     reserve_price: int = Field(description="Reserve price in whole INR rupees, numeric only, no commas")
-    carpet_area: float = Field(description="Carpet area in square feet")
-    auction_date: str = Field(description="ISO-8601 date-time of the e-auction, e.g. 2026-12-12T11:00:00")
-    raw_notice_url: Optional[str] = Field(default=None, description="Source URL of the notice, if known")
-
-    property_type: str = Field(
-        description="One of: RESIDENTIAL_APARTMENT, COMMERCIAL_OFFICE, RETAIL_SHOP, INDUSTRIAL_UNIT, PLOT_LAND, WAREHOUSE"
-    )
+    emd_amount: Optional[int] = Field(default=None, description="EMD amount in whole INR rupees, numeric only")
+    emd_last_date: Optional[str] = Field(default=None, description="EMD last date in ISO-8601 format")
+    auction_start_date: Optional[str] = Field(default=None, description="Auction start date in ISO-8601 format")
+    auction_end_date: Optional[str] = Field(default=None, description="Auction end date in ISO-8601 format")
+    raw_notice_url: Optional[str] = Field(default=None, description="Source URL of the listing")
+    property_type: str = Field(description="One of: RESIDENTIAL, COMMERCIAL, AGRICULTURAL, INDUSTRIAL, OTHERS")
     rera_registered: bool = Field(description="Whether a MahaRERA registration number is present")
     rera_number: Optional[str] = Field(default=None)
-    legal_encumbrances: Optional[str] = Field(
-        default=None, description="Summary of any disputes, liens, or litigations mentioned"
-    )
-
+    legal_encumbrances: Optional[str] = Field(default=None, description="Any disputes or liens mentioned")
     ai_summary: str = Field(description="A crisp 2-3 sentence plain-English summary of this auction for a buyer")
 
 
@@ -205,13 +234,11 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
     locality_key = parsed.locality.strip().lower()
     rate_per_sqft = MUMBAI_MARKET_RATE_PER_SQFT.get(locality_key, DEFAULT_MARKET_RATE_PER_SQFT)
 
-    market_price_estimate = round(rate_per_sqft * parsed.carpet_area)
     valuation_gap_pct = round(
-        ((market_price_estimate - parsed.reserve_price) / market_price_estimate) * 100, 2
-    ) if market_price_estimate > 0 else 0.0
+        ((rate_per_sqft - parsed.reserve_price) / rate_per_sqft) * 100, 2
+    ) if rate_per_sqft > 0 else 0.0
 
-    # --- Risk index heuristic (0 = low risk, 100 = high risk) ---
-    risk_index = 10.0  # base risk for any distress-sale/SARFAESI property
+    risk_index = 10.0
     rationale_points = []
 
     if not parsed.rera_registered:
@@ -222,11 +249,11 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
 
     if parsed.legal_encumbrances:
         risk_index += 30
-        rationale_points.append("Legal/financial encumbrance flagged in notice: " + parsed.legal_encumbrances[:120])
+        rationale_points.append("Legal/financial encumbrance flagged: " + parsed.legal_encumbrances[:120])
 
     if valuation_gap_pct > 40:
         risk_index += 15
-        rationale_points.append(f"Unusually large valuation gap of {valuation_gap_pct}% — verify title & possession")
+        rationale_points.append(f"Large valuation gap of {valuation_gap_pct}% — verify title & possession")
     elif valuation_gap_pct < 5:
         rationale_points.append("Reserve price is close to market rate — limited distress discount")
 
@@ -235,7 +262,7 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
     return {
         "riskIndex": risk_index,
         "valuationGapPct": valuation_gap_pct,
-        "marketPriceEstimateInr": market_price_estimate,
+        "marketRatePerSqft": rate_per_sqft,
         "rationale": "; ".join(rationale_points) + ".",
         "summary": parsed.ai_summary,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
@@ -247,12 +274,15 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
 # ---------------------------------------------------------------
 def post_to_backend(parsed: Optional[ParsedAuctionNotice], ai_insights: dict) -> httpx.Response:
     payload = {
+        "propertyId": parsed.property_id if parsed else None,
         "locality": parsed.locality if parsed else None,
         "submarket": parsed.submarket if parsed else None,
         "bankName": parsed.bank_name if parsed else None,
         "reservePrice": parsed.reserve_price if parsed else None,
-        "carpetArea": parsed.carpet_area if parsed else None,
-        "auctionDate": parsed.auction_date if parsed else None,
+        "emdAmount": parsed.emd_amount if parsed else None,
+        "emdLastDate": parsed.emd_last_date if parsed else None,
+        "auctionStartDate": parsed.auction_start_date if parsed else None,
+        "auctionEndDate": parsed.auction_end_date if parsed else None,
         "rawNoticeUrl": parsed.raw_notice_url if parsed else None,
         "propertyType": parsed.property_type if parsed else None,
         "reraRegistered": parsed.rera_registered if parsed else None,
@@ -284,28 +314,44 @@ def main() -> int:
     logger.info("Starting Mumbai auctions ingestion cron run...")
 
     try:
-        try:
-            parsed = parse_auction_notice(RAW_AUCTION_NOTICE_TEXT)
-            logger.info(f"Parsed notice: {parsed.model_dump_json()}")
-            ai_insights = compute_ai_insights(parsed)
-            logger.info(f"Computed AI insights: {json.dumps(ai_insights)}")
-        except Exception as ai_exc:
-            logger.warning(f"AI parsing failed, storing raw fallback: {ai_exc}")
-            parsed = None
-            ai_insights = {"error": str(ai_exc), "rawText": RAW_AUCTION_NOTICE_TEXT[:500]}
-
-        response = post_to_backend(parsed, ai_insights)
-
-        if response.status_code in (200, 201):
-            logger.info(f"Ingestion SUCCESS ({response.status_code}): {response.text}")
-            return 0
-        else:
-            logger.error(f"Ingestion FAILED ({response.status_code}): {response.text}")
-            return 1
-
+        listings = fetch_auction_notices(max_listings=10)
     except Exception as exc:
-        logger.exception(f"Unhandled error during ingestion run: {exc}")
+        logger.error(f"Failed to fetch listings from ibapi.in: {exc}")
         return 1
+
+    if not listings:
+        logger.warning("No listings returned from ibapi.in, exiting.")
+        return 0
+
+    success, failed = 0, 0
+    for i, listing in enumerate(listings):
+        raw_text, source_url = listing_to_text(listing)
+        logger.info(f"Processing listing {i + 1}/{len(listings)}: {source_url}")
+        try:
+            parsed = parse_auction_notice(raw_text)
+            if parsed.raw_notice_url is None:
+                parsed.raw_notice_url = source_url
+            ai_insights = compute_ai_insights(parsed)
+            logger.info(f"Listing {i + 1} parsed: {parsed.model_dump_json()}")
+        except Exception as ai_exc:
+            logger.warning(f"AI parsing failed for listing {i + 1}, storing fallback: {ai_exc}")
+            parsed = None
+            ai_insights = {"error": str(ai_exc), "rawText": raw_text[:500]}
+
+        try:
+            response = post_to_backend(parsed, ai_insights)
+            if response.status_code in (200, 201):
+                logger.info(f"Listing {i + 1} ingested OK ({response.status_code})")
+                success += 1
+            else:
+                logger.error(f"Listing {i + 1} failed ({response.status_code}): {response.text}")
+                failed += 1
+        except Exception as post_exc:
+            logger.error(f"POST failed for listing {i + 1}: {post_exc}")
+            failed += 1
+
+    logger.info(f"Run complete — {success} succeeded, {failed} failed out of {len(listings)}")
+    return 0 if failed == 0 else 1
 
 
 # ---------------------------------------------------------------

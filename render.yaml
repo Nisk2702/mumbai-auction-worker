@@ -2,7 +2,7 @@ services:
   - type: web
     name: mumbai-auction-worker
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && playwright install chromium --with-deps
     startCommand: python main.py
     plan: free
     envVars:
