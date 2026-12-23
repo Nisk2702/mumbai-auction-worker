@@ -271,24 +271,76 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
 
 # ---------------------------------------------------------------
 # 6. POST STRUCTURED PAYLOAD TO SPRING BOOT BACKEND
+#    Idempotent — 201 = inserted, 200 = updated, 204 = unchanged.
+#    Returns (status_code, action_string).
 # ---------------------------------------------------------------
-def post_to_backend(parsed: Optional[ParsedAuctionNotice], ai_insights: dict) -> httpx.Response:
+def post_to_backend(
+    parsed: Optional[ParsedAuctionNotice],
+    ai_insights: dict,
+    source: str = "BAANKNET",
+    content_hash: Optional[str] = None,
+    raw_payload: Optional[dict] = None,
+) -> httpx.Response:
+
+    from scrapers.baanknet_scraper import ParsedAuctionNotice as BaankNetParsed
+    # Pull BaankNet-specific fields if the object has them
+    area_sqft         = getattr(parsed, "area_sqft", None)
+    built_up_area     = getattr(parsed, "built_up_area_sqft", None)
+    possession_type   = getattr(parsed, "possession_type", None)
+    type_of_action    = getattr(parsed, "type_of_action", None)
+    property_sub_type = getattr(parsed, "property_sub_type", None)
+    image_urls        = getattr(parsed, "image_urls", None)
+    pincode           = getattr(parsed, "pincode", None)
+    borrower_name     = getattr(parsed, "borrower_name", None)
+    inspection_start  = getattr(parsed, "inspection_start", None)
+    inspection_end    = getattr(parsed, "inspection_end", None)
+    district          = getattr(parsed, "district", None)
+
     payload = {
-        "propertyId": parsed.property_id if parsed else None,
-        "locality": parsed.locality if parsed else None,
-        "submarket": parsed.submarket if parsed else None,
-        "bankName": parsed.bank_name if parsed else None,
-        "reservePrice": parsed.reserve_price if parsed else None,
-        "emdAmount": parsed.emd_amount if parsed else None,
-        "emdLastDate": parsed.emd_last_date if parsed else None,
-        "auctionStartDate": parsed.auction_start_date if parsed else None,
-        "auctionEndDate": parsed.auction_end_date if parsed else None,
-        "rawNoticeUrl": parsed.raw_notice_url if parsed else None,
-        "propertyType": parsed.property_type if parsed else None,
-        "reraRegistered": parsed.rera_registered if parsed else None,
-        "reraNumber": parsed.rera_number if parsed else None,
+        # Source identity
+        "source":           source,
+        "sourcePropertyId": parsed.property_id if parsed else None,
+        "propertyId":       parsed.property_id if parsed else None,  # legacy compat
+        "contentHash":      content_hash,
+
+        # Property
+        "title":            getattr(parsed, "title", None),
+        "locality":         parsed.locality if parsed else None,
+        "district":         district,
+        "submarket":        parsed.submarket if parsed else None,
+        "bankName":         parsed.bank_name if parsed else None,
+        "propertyType":     parsed.property_type if parsed else None,
+        "propertySubType":  property_sub_type,
+        "pincode":          pincode,
+
+        # Economics
+        "reservePrice":     parsed.reserve_price if parsed else None,
+        "emdAmount":        parsed.emd_amount if parsed else None,
+        "areaSqft":         area_sqft,
+        "builtUpAreaSqft":  built_up_area,
+
+        # Dates
+        "emdLastDate":       parsed.emd_last_date if parsed else None,
+        "auctionStartDate":  parsed.auction_start_date if parsed else None,
+        "auctionEndDate":    parsed.auction_end_date if parsed else None,
+        "inspectionStart":   inspection_start,
+        "inspectionEnd":     inspection_end,
+
+        # Descriptive
+        "possessionType":    possession_type,
+        "typeOfAction":      type_of_action,
+        "reraRegistered":    parsed.rera_registered if parsed else None,
+        "reraNumber":        parsed.rera_number if parsed else None,
+        "borrowerName":      borrower_name,
         "legalEncumbrances": parsed.legal_encumbrances if parsed else None,
-        "aiInsights": ai_insights,
+        "rawNoticeUrl":      parsed.raw_notice_url if parsed else None,
+        "imageUrls":         image_urls,
+
+        # AI
+        "aiInsights":        ai_insights,
+
+        # Raw source payload stored verbatim
+        "rawPayload":        raw_payload,
     }
 
     headers = {
@@ -296,15 +348,170 @@ def post_to_backend(parsed: Optional[ParsedAuctionNotice], ai_insights: dict) ->
         "X-Internal-Secret": INTERNAL_AUTH_SECRET,
     }
 
-    logger.info(f"POSTing structured payload to {INGEST_ENDPOINT} ...")
-    with httpx.Client(timeout=500.0) as http_client:
-        # wake up Render free tier before sending payload
-        try:
-            http_client.get(f"{SPRING_BACKEND_URL.rstrip('/')}/actuator/health", timeout=60.0)
-        except Exception:
-            pass
-        response = http_client.post(INGEST_ENDPOINT, headers=headers, content=json.dumps(payload))
+    logger.info(f"POSTing to {INGEST_ENDPOINT} [{source} / {payload.get('sourcePropertyId')}]")
+    with httpx.Client(timeout=30.0) as http_client:
+        response = http_client.post(INGEST_ENDPOINT, headers=headers, content=json.dumps(payload, default=str))
     return response
+
+
+# ---------------------------------------------------------------
+# 7. INGESTION RUN LIFECYCLE — open/close runs via backend API
+# ---------------------------------------------------------------
+
+def open_ingestion_run(source: str) -> Optional[str]:
+    """Open a run record in the backend. Returns run_id or None on failure."""
+    try:
+        url = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/ingestion-runs"
+        with httpx.Client(timeout=15.0) as c:
+            resp = c.post(url,
+                          headers={"Content-Type": "application/json",
+                                   "X-Internal-Secret": INTERNAL_AUTH_SECRET},
+                          content=json.dumps({"source": source, "workerVersion": os.getenv("RENDER_GIT_COMMIT", "local")}))
+        if resp.status_code == 201:
+            return str(resp.json().get("runId"))
+    except Exception as e:
+        logger.warning(f"Could not open ingestion run for {source}: {e}")
+    return None
+
+
+def close_ingestion_run(run_id: Optional[str], source: str, status: str,
+                         found: int, inserted: int, updated: int, skipped: int,
+                         error: Optional[str], seen_ids: list[str]) -> None:
+    """Close a run record. Safe to call even if open_ingestion_run failed."""
+    if not run_id:
+        return
+    try:
+        url = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/ingestion-runs/{run_id}"
+        with httpx.Client(timeout=15.0) as c:
+            c.patch(url,
+                    headers={"Content-Type": "application/json",
+                             "X-Internal-Secret": INTERNAL_AUTH_SECRET},
+                    content=json.dumps({
+                        "status": status,
+                        "recordsFound": found,
+                        "recordsInserted": inserted,
+                        "recordsUpdated": updated,
+                        "recordsSkipped": skipped,
+                        "errorMessage": error,
+                        "seenPropertyIds": seen_ids,
+                    }))
+    except Exception as e:
+        logger.warning(f"Could not close ingestion run {run_id}: {e}")
+
+
+# ---------------------------------------------------------------
+# BAANKNET PIPELINE — imported here to keep the import near usage
+# ---------------------------------------------------------------
+def _run_baanknet_pipeline() -> tuple[int, int]:
+    """
+    Scrape BaankNet MMR listings, enrich with Gemini, and POST to backend.
+    Returns (success_count, failed_count).
+    """
+    from scrapers.baanknet_scraper import BaankNetScraper
+
+    run_id = open_ingestion_run("BAANKNET")
+    logger.info(f"--- BaankNet MMR scraper starting (run_id={run_id}) ---")
+
+    found = inserted = updated = skipped = failed = 0
+    seen_ids: list[str] = []
+    run_error: Optional[str] = None
+
+    try:
+        with BaankNetScraper() as scraper:
+            results = scraper.fetch_mmr_listings(max_per_district=50)
+        found = len(results)
+    except Exception as exc:
+        run_error = str(exc)
+        logger.error(f"BaankNet fetch failed: {exc}")
+        close_ingestion_run(run_id, "BAANKNET", "FAILED", 0, 0, 0, 0, run_error, [])
+        return 0, 0
+
+    if not results:
+        logger.info("BaankNet: no new or changed listings this run.")
+        close_ingestion_run(run_id, "BAANKNET", "SUCCESS", 0, 0, 0, 0, None, [])
+        return 0, 0
+
+    logger.info(f"BaankNet: {found} new/changed listings to process")
+
+    for i, (parsed, content_hash, raw_src) in enumerate(results):
+        label = f"BaankNet {i+1}/{found} [{parsed.property_id}]"
+        seen_ids.append(parsed.property_id)
+
+        # Build enrichment text for Gemini
+        raw_text = (
+            f"Property ID: {parsed.property_id}\n"
+            f"Bank Name: {parsed.bank_name}\n"
+            f"Property Type: {parsed.property_type} / {parsed.property_sub_type}\n"
+            f"Reserve Price (Rs): {parsed.reserve_price}\n"
+            f"Area: {parsed.area_sqft} sq feet\n"
+            f"EMD Last Date: {parsed.emd_last_date}\n"
+            f"Auction Start Date: {parsed.auction_start_date}\n"
+            f"Auction End Date: {parsed.auction_end_date}\n"
+            f"Locality: {parsed.locality}\n"
+            f"Possession Type: {parsed.possession_type}\n"
+            f"Type of Action: {parsed.type_of_action}\n"
+            f"Borrower Address: {(parsed.legal_encumbrances or '')[:200]}\n"
+            f"Source: {parsed.raw_notice_url}\n"
+        )
+
+        try:
+            gemini_parsed = parse_auction_notice(raw_text)
+            gemini_parsed.raw_notice_url = parsed.raw_notice_url
+            if not gemini_parsed.property_id:
+                gemini_parsed.property_id = parsed.property_id
+            ai_insights = compute_ai_insights(gemini_parsed)
+            ai_insights["contentHash"]      = content_hash
+            ai_insights["areaSqft"]         = parsed.area_sqft
+            ai_insights["builtUpAreaSqft"]  = parsed.built_up_area_sqft
+            ai_insights["possessionType"]   = parsed.possession_type
+            ai_insights["typeOfAction"]     = parsed.type_of_action
+            ai_insights["propertySubType"]  = parsed.property_sub_type
+            ai_insights["imageUrls"]        = parsed.image_urls[:5]
+            ai_insights["source"]           = "baanknet"
+            final_parsed = gemini_parsed
+        except Exception as ai_exc:
+            logger.warning(f"{label}: Gemini failed, using raw BaankNet data: {ai_exc}")
+            final_parsed = parsed
+            ai_insights = {
+                "summary": parsed.ai_summary,
+                "contentHash": content_hash,
+                "areaSqft": parsed.area_sqft,
+                "possessionType": parsed.possession_type,
+                "typeOfAction": parsed.type_of_action,
+                "propertySubType": parsed.property_sub_type,
+                "imageUrls": parsed.image_urls[:5],
+                "source": "baanknet",
+                "error": str(ai_exc),
+            }
+
+        try:
+            response = post_to_backend(
+                final_parsed, ai_insights,
+                source="BAANKNET",
+                content_hash=content_hash,
+                raw_payload=raw_src,
+            )
+            if response.status_code == 201:
+                logger.info(f"{label} inserted")
+                inserted += 1
+            elif response.status_code == 200:
+                logger.info(f"{label} updated")
+                updated += 1
+            elif response.status_code == 204:
+                logger.debug(f"{label} skipped (unchanged)")
+                skipped += 1
+            else:
+                logger.error(f"{label} failed ({response.status_code}): {response.text[:200]}")
+                failed += 1
+        except Exception as post_exc:
+            logger.error(f"{label} POST failed: {post_exc}")
+            failed += 1
+
+    final_status = "SUCCESS" if failed == 0 else ("PARTIAL" if inserted + updated > 0 else "FAILED")
+    close_ingestion_run(run_id, "BAANKNET", final_status,
+                         found, inserted, updated, skipped,
+                         run_error, seen_ids)
+    return inserted + updated, failed
 
 
 # ---------------------------------------------------------------
@@ -313,45 +520,79 @@ def post_to_backend(parsed: Optional[ParsedAuctionNotice], ai_insights: dict) ->
 def main() -> int:
     logger.info("Starting Mumbai auctions ingestion cron run...")
 
+    total_success, total_failed = 0, 0
+
+    # --- Source 1: ibapi.in (Playwright scraper — kept for backward compat) ---
+    logger.info("=== Source 1: ibapi.in (Playwright) ===")
+    ibapi_run_id = open_ingestion_run("IBAPI")
+    ibapi_found = ibapi_inserted = ibapi_updated = ibapi_skipped = ibapi_failed = 0
+    ibapi_seen_ids: list[str] = []
+    ibapi_error: Optional[str] = None
+
     try:
         listings = fetch_auction_notices(max_listings=10)
+        ibapi_found = len(listings)
     except Exception as exc:
+        ibapi_error = str(exc)
         logger.error(f"Failed to fetch listings from ibapi.in: {exc}")
-        return 1
+        listings = []
 
-    if not listings:
-        logger.warning("No listings returned from ibapi.in, exiting.")
-        return 0
-
-    success, failed = 0, 0
     for i, listing in enumerate(listings):
         raw_text, source_url = listing_to_text(listing)
-        logger.info(f"Processing listing {i + 1}/{len(listings)}: {source_url}")
+        logger.info(f"Processing ibapi listing {i + 1}/{len(listings)}: {source_url}")
         try:
             parsed = parse_auction_notice(raw_text)
             if parsed.raw_notice_url is None:
                 parsed.raw_notice_url = source_url
+            if parsed.property_id:
+                ibapi_seen_ids.append(parsed.property_id)
             ai_insights = compute_ai_insights(parsed)
-            logger.info(f"Listing {i + 1} parsed: {parsed.model_dump_json()}")
+            ai_insights["source"] = "ibapi"
         except Exception as ai_exc:
-            logger.warning(f"AI parsing failed for listing {i + 1}, storing fallback: {ai_exc}")
+            logger.warning(f"AI parsing failed for ibapi listing {i + 1}: {ai_exc}")
             parsed = None
-            ai_insights = {"error": str(ai_exc), "rawText": raw_text[:500]}
+            ai_insights = {"error": str(ai_exc), "rawText": raw_text[:500], "source": "ibapi"}
 
         try:
-            response = post_to_backend(parsed, ai_insights)
-            if response.status_code in (200, 201):
-                logger.info(f"Listing {i + 1} ingested OK ({response.status_code})")
-                success += 1
+            response = post_to_backend(parsed, ai_insights, source="IBAPI")
+            if response.status_code == 201:
+                ibapi_inserted += 1
+                total_success += 1
+            elif response.status_code == 200:
+                ibapi_updated += 1
+                total_success += 1
+            elif response.status_code == 204:
+                ibapi_skipped += 1
             else:
-                logger.error(f"Listing {i + 1} failed ({response.status_code}): {response.text}")
-                failed += 1
+                logger.error(f"ibapi listing {i+1} failed ({response.status_code}): {response.text}")
+                ibapi_failed += 1
+                total_failed += 1
         except Exception as post_exc:
-            logger.error(f"POST failed for listing {i + 1}: {post_exc}")
-            failed += 1
+            logger.error(f"POST failed for ibapi listing {i + 1}: {post_exc}")
+            ibapi_failed += 1
+            total_failed += 1
 
-    logger.info(f"Run complete — {success} succeeded, {failed} failed out of {len(listings)}")
-    return 0 if failed == 0 else 1
+    ibapi_status = "SUCCESS" if ibapi_failed == 0 else ("PARTIAL" if ibapi_inserted + ibapi_updated > 0 else "FAILED")
+    if ibapi_error and ibapi_found == 0:
+        ibapi_status = "FAILED"
+    close_ingestion_run(ibapi_run_id, "IBAPI", ibapi_status,
+                         ibapi_found, ibapi_inserted, ibapi_updated, ibapi_skipped,
+                         ibapi_error, ibapi_seen_ids)
+    logger.info(f"ibapi.in: {ibapi_inserted} inserted, {ibapi_updated} updated, "
+                f"{ibapi_skipped} skipped, {ibapi_failed} failed")
+
+    # --- Source 2: BaankNet MMR (httpx, no Playwright) ---
+    logger.info("=== Source 2: BaankNet MMR (httpx) ===")
+    bn_success, bn_failed = _run_baanknet_pipeline()
+    total_success += bn_success
+    total_failed += bn_failed
+
+    logger.info(
+        f"Run complete — {total_success} total succeeded, "
+        f"{total_failed} total failed "
+        f"(ibapi + baanknet combined)"
+    )
+    return 0 if total_failed == 0 else 1
 
 
 # ---------------------------------------------------------------
