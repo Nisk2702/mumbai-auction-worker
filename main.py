@@ -147,51 +147,53 @@ def listing_to_text(listing: dict) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------
-# 2. STRICT PYDANTIC SCHEMA — mirrors the Java AuctionIngestRequest DTO
+# 2. STRICT PYDANTIC SCHEMA — Gemini enrichment target for ibapi notices
+#    (BaankNet uses scrapers/baanknet_scraper.py's own schema)
 # ---------------------------------------------------------------
 class ParsedAuctionNotice(BaseModel):
     property_id: Optional[str] = Field(default=None, description="Unique property ID e.g. BARB00622020004")
-    locality: str = Field(description="City/locality of the property e.g. 'Kandivali East'")
-    submarket: Literal["SOUTH_MUMBAI", "WESTERN_SUBURBS", "CENTRAL_MUMBAI"] = Field(
+    locality: str = Field(description="Title-cased city/locality e.g. 'Kandivali East'")
+    submarket: Literal[
+        "SOUTH_MUMBAI", "WESTERN_SUBURBS", "CENTRAL_SUBURBS",
+        "HARBOUR_NAVI_MUMBAI", "THANE_DISTRICT", "EXTENDED_MMR", "UNKNOWN"
+    ] = Field(
         description=(
-            "Classify into exactly one of these three Mumbai regions. "
-            "SOUTH_MUMBAI = Colaba/Worli/Bandra south of Mahim; "
-            "WESTERN_SUBURBS = Bandra north through Andheri/Powai/Borivali; "
-            "CENTRAL_MUMBAI = Dadar/Parel/Chembur/Kurla/Thane corridor."
+            "7-zone MMR classification. "
+            "SOUTH_MUMBAI=Island City south of Sion; "
+            "WESTERN_SUBURBS=Bandra→Borivali/Mira Road; "
+            "CENTRAL_SUBURBS=Sion/Kurla/Chembur/Mulund; "
+            "HARBOUR_NAVI_MUMBAI=Vashi/Nerul/Panvel/Navi Mumbai; "
+            "THANE_DISTRICT=Thane city+Kalyan-Dombivli+Bhiwandi; "
+            "EXTENDED_MMR=Raigad/Karjat/Khopoli/Neral/Mahad; "
+            "UNKNOWN=cannot classify reliably."
         )
     )
     bank_name: str = Field(description="Name of the bank e.g. 'BANK OF BARODA'")
-    reserve_price: int = Field(description="Reserve price in whole INR rupees, numeric only, no commas")
-    emd_amount: Optional[int] = Field(default=None, description="EMD amount in whole INR rupees, numeric only")
-    emd_last_date: Optional[str] = Field(default=None, description="EMD last date in ISO-8601 format")
-    auction_start_date: Optional[str] = Field(default=None, description="Auction start date in ISO-8601 format")
-    auction_end_date: Optional[str] = Field(default=None, description="Auction end date in ISO-8601 format")
-    raw_notice_url: Optional[str] = Field(default=None, description="Source URL of the listing")
-    property_type: str = Field(description="One of: RESIDENTIAL, COMMERCIAL, AGRICULTURAL, INDUSTRIAL, OTHERS")
-    rera_registered: bool = Field(description="Whether a MahaRERA registration number is present")
+    reserve_price: int = Field(description="Reserve price in whole INR rupees, numeric only")
+    emd_amount: Optional[int] = Field(default=None)
+    emd_last_date: Optional[str] = Field(default=None, description="ISO-8601")
+    auction_start_date: Optional[str] = Field(default=None, description="ISO-8601")
+    auction_end_date: Optional[str] = Field(default=None, description="ISO-8601")
+    raw_notice_url: Optional[str] = Field(default=None)
+    property_type: str = Field(description="RESIDENTIAL|COMMERCIAL|AGRICULTURAL|INDUSTRIAL|OTHERS")
+    # 3-state RERA
+    rera_status: Literal["REGISTERED", "NOT_FOUND_IN_NOTICE", "PARSE_FAILED"] = Field(
+        default="NOT_FOUND_IN_NOTICE",
+        description=(
+            "REGISTERED=RERA number present; "
+            "NOT_FOUND_IN_NOTICE=no mention; "
+            "PARSE_FAILED=mentioned but could not extract number."
+        )
+    )
     rera_number: Optional[str] = Field(default=None)
-    legal_encumbrances: Optional[str] = Field(default=None, description="Any disputes or liens mentioned")
-    ai_summary: str = Field(description="A crisp 2-3 sentence plain-English summary of this auction for a buyer")
+    legal_encumbrances: Optional[str] = Field(default=None)
+    ai_summary: str = Field(description="2-3 sentence plain-English buyer summary")
 
 
 # ---------------------------------------------------------------
-# 3. MOCK MUMBAI MARKET PRICE DICTIONARY (Rs. per sq.ft, carpet area)
-#    In production this would come from a live comps API / internal DB.
+# 3. MARKET RATE DICT — lives in scrapers/baanknet_scraper.py
+#    Imported here only for compute_ai_insights (ibapi path)
 # ---------------------------------------------------------------
-MUMBAI_MARKET_RATE_PER_SQFT = {
-    "powai": 26500,
-    "andheri east": 24500,
-    "andheri west": 27500,
-    "bandra west": 55000,
-    "bandra east": 34000,
-    "worli": 62000,
-    "lower parel": 45000,
-    "thane west": 15500,
-    "goregaon east": 21000,
-    "chembur": 22500,
-    "malad west": 19500,
-}
-DEFAULT_MARKET_RATE_PER_SQFT = 20000  # fallback for unmapped localities
 
 
 # ---------------------------------------------------------------
@@ -228,44 +230,88 @@ def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
 
 
 # ---------------------------------------------------------------
-# 5. COMPUTE AI INSIGHTS (matches the ai_insights JSONB shape)
+# 5. COMPUTE AI INSIGHTS
+#    - Guardrailed discount: NULL when area is missing, benchmark is weak,
+#      or the computed value is outside the [-50%, +90%] validity window.
+#    - 3-state RERA used for risk index.
+#    - Fill-rate signals tracked per listing.
 # ---------------------------------------------------------------
 def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
-    locality_key = parsed.locality.strip().lower()
-    rate_per_sqft = MUMBAI_MARKET_RATE_PER_SQFT.get(locality_key, DEFAULT_MARKET_RATE_PER_SQFT)
+    from scrapers.mmr_classifier import normalize_locality
 
-    valuation_gap_pct = round(
-        ((rate_per_sqft - parsed.reserve_price) / rate_per_sqft) * 100, 2
-    ) if rate_per_sqft > 0 else 0.0
+    locality_key = normalize_locality(getattr(parsed, "locality", "") or "").lower()
 
+    # --- Guardrailed discount ---
+    # Re-use the scraper's discount logic (single source of truth)
+    area_sqft = getattr(parsed, "area_sqft", None)
+    discount_pct: Optional[float] = None
+    discount_confidence = "NONE"
+    if area_sqft and area_sqft > 0 and parsed.property_type not in ("AGRICULTURAL", "INDUSTRIAL", "OTHERS"):
+        from scrapers.baanknet_scraper import _MARKET_RATES, _DISCOUNT_LOW_THRESHOLD, _DISCOUNT_HIGH_THRESHOLD
+        rate = None
+        best_len = 0
+        for key, r in _MARKET_RATES.items():
+            if key in locality_key and len(key) > best_len:
+                best_len = len(key)
+                rate = r
+        if rate:
+            market_val = rate * area_sqft
+            pct = round((market_val - parsed.reserve_price) / market_val * 100, 2)
+            if _DISCOUNT_LOW_THRESHOLD <= pct <= _DISCOUNT_HIGH_THRESHOLD:
+                discount_pct = pct
+                discount_confidence = "HIGH" if best_len >= 8 else "MEDIUM"
+            else:
+                logger.warning(
+                    f"Discount guardrail (ibapi): {parsed.locality} "
+                    f"reserve=₹{parsed.reserve_price:,} area={area_sqft}sqft "
+                    f"→ {pct:.1f}% (storing NULL)"
+                )
+
+    # --- Risk index ---
     risk_index = 10.0
     rationale_points = []
 
-    if not parsed.rera_registered:
-        risk_index += 20
-        rationale_points.append("Property is not RERA registered")
-    else:
+    rera_status = getattr(parsed, "rera_status", None)
+    if rera_status == "REGISTERED":
         rationale_points.append("RERA registration verified")
+    elif rera_status == "PARSE_FAILED":
+        risk_index += 10
+        rationale_points.append("RERA mentioned but number could not be extracted")
+    else:
+        risk_index += 20
+        rationale_points.append("No RERA registration found in notice")
 
     if parsed.legal_encumbrances:
         risk_index += 30
         rationale_points.append("Legal/financial encumbrance flagged: " + parsed.legal_encumbrances[:120])
 
-    if valuation_gap_pct > 40:
-        risk_index += 15
-        rationale_points.append(f"Large valuation gap of {valuation_gap_pct}% — verify title & possession")
-    elif valuation_gap_pct < 5:
-        rationale_points.append("Reserve price is close to market rate — limited distress discount")
+    if discount_pct is not None:
+        if discount_pct > 40:
+            risk_index += 15
+            rationale_points.append(f"Large valuation gap {discount_pct:.1f}% — verify title & possession")
+        elif discount_pct < 5:
+            rationale_points.append("Reserve price close to market rate — limited distress discount")
 
     risk_index = min(round(risk_index, 2), 100.0)
 
+    # --- Field-level fill rates for this single record (aggregated per run in close_ingestion_run) ---
+    has_auction_date  = parsed.auction_start_date is not None
+    has_notice_url    = parsed.raw_notice_url is not None
+    has_rera          = rera_status == "REGISTERED"
+
     return {
-        "riskIndex": risk_index,
-        "valuationGapPct": valuation_gap_pct,
-        "marketRatePerSqft": rate_per_sqft,
-        "rationale": "; ".join(rationale_points) + ".",
-        "summary": parsed.ai_summary,
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "riskIndex":           risk_index,
+        "valuationGapPct":     discount_pct,          # None when unreliable
+        "discountConfidence":  discount_confidence,
+        "reraStatus":          rera_status or "NOT_FOUND_IN_NOTICE",
+        "rationale":           "; ".join(rationale_points) + "." if rationale_points else "",
+        "summary":             parsed.ai_summary,
+        "generatedAt":         datetime.now(timezone.utc).isoformat(),
+        "_fillFlags": {        # stripped before storing in DB
+            "hasAuctionDate": has_auction_date,
+            "hasNoticeUrl":   has_notice_url,
+            "hasRera":        has_rera,
+        },
     }
 
 
@@ -376,35 +422,62 @@ def open_ingestion_run(source: str) -> Optional[str]:
 
 def close_ingestion_run(run_id: Optional[str], source: str, status: str,
                          found: int, inserted: int, updated: int, skipped: int,
-                         error: Optional[str], seen_ids: list[str]) -> None:
+                         error: Optional[str], seen_ids: list[str],
+                         fill_rates: Optional[dict] = None) -> None:
     """Close a run record. Safe to call even if open_ingestion_run failed."""
     if not run_id:
         return
     try:
         url = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/ingestion-runs/{run_id}"
+        body = {
+            "status": status,
+            "recordsFound": found,
+            "recordsInserted": inserted,
+            "recordsUpdated": updated,
+            "recordsSkipped": skipped,
+            "errorMessage": error,
+            "seenPropertyIds": seen_ids,
+        }
+        if fill_rates:
+            body["fillRates"] = fill_rates
         with httpx.Client(timeout=15.0) as c:
             c.patch(url,
                     headers={"Content-Type": "application/json",
                              "X-Internal-Secret": INTERNAL_AUTH_SECRET},
-                    content=json.dumps({
-                        "status": status,
-                        "recordsFound": found,
-                        "recordsInserted": inserted,
-                        "recordsUpdated": updated,
-                        "recordsSkipped": skipped,
-                        "errorMessage": error,
-                        "seenPropertyIds": seen_ids,
-                    }))
+                    content=json.dumps(body))
     except Exception as e:
         logger.warning(f"Could not close ingestion run {run_id}: {e}")
 
 
 # ---------------------------------------------------------------
-# BAANKNET PIPELINE — imported here to keep the import near usage
+# BAANKNET PIPELINE
 # ---------------------------------------------------------------
+
+# Circuit breaker: refuse to run the stale-listing sweep if this run looks
+# like a partial scrape. Floor = 300 listings; threshold = 70% of last run.
+_CIRCUIT_BREAKER_FLOOR       = 300
+_CIRCUIT_BREAKER_THRESHOLD   = 0.70
+
+
+def _get_last_healthy_baanknet_count() -> int:
+    """
+    Read the records_found value from the most recent SUCCESS BaankNet run.
+    Returns 0 if none exists (first run — circuit breaker stays open).
+    """
+    try:
+        url = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/ingestion-runs/last-healthy?source=BAANKNET"
+        with httpx.Client(timeout=10.0) as c:
+            resp = c.get(url, headers={"X-Internal-Secret": INTERNAL_AUTH_SECRET})
+        if resp.status_code == 200:
+            return int(resp.json().get("recordsFound", 0))
+    except Exception as e:
+        logger.debug(f"Could not fetch last healthy count: {e}")
+    return 0
+
+
 def _run_baanknet_pipeline() -> tuple[int, int]:
     """
-    Scrape BaankNet MMR listings, enrich with Gemini, and POST to backend.
+    Scrape BaankNet MMR, enrich with Gemini, POST to backend.
     Returns (success_count, failed_count).
     """
     from scrapers.baanknet_scraper import BaankNetScraper
@@ -416,6 +489,12 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
     seen_ids: list[str] = []
     run_error: Optional[str] = None
 
+    # --- Fill-rate accumulators (reported in close_ingestion_run) ---
+    total_processed          = 0
+    fill_auction_date        = 0
+    fill_notice_url          = 0
+    fill_rera_registered     = 0
+
     try:
         with BaankNetScraper() as scraper:
             results = scraper.fetch_mmr_listings(max_per_district=50)
@@ -423,19 +502,22 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
     except Exception as exc:
         run_error = str(exc)
         logger.error(f"BaankNet fetch failed: {exc}")
-        close_ingestion_run(run_id, "BAANKNET", "FAILED", 0, 0, 0, 0, run_error, [])
+        close_ingestion_run(run_id, "BAANKNET", "FAILED", 0, 0, 0, 0, run_error, [],
+                            fill_rates={})
         return 0, 0
 
     if not results:
         logger.info("BaankNet: no new or changed listings this run.")
-        close_ingestion_run(run_id, "BAANKNET", "SUCCESS", 0, 0, 0, 0, None, [])
+        close_ingestion_run(run_id, "BAANKNET", "SUCCESS", 0, 0, 0, 0, None, [],
+                            fill_rates={})
         return 0, 0
 
     logger.info(f"BaankNet: {found} new/changed listings to process")
 
-    for i, (parsed, content_hash, raw_src) in enumerate(results):
+    for i, (parsed, chash, raw_src) in enumerate(results):
         label = f"BaankNet {i+1}/{found} [{parsed.property_id}]"
-        seen_ids.append(parsed.property_id)
+        if parsed.property_id:
+            seen_ids.append(parsed.property_id)
 
         # Build enrichment text for Gemini
         raw_text = (
@@ -454,13 +536,20 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
             f"Source: {parsed.raw_notice_url}\n"
         )
 
+        gemini_ok = False
         try:
             gemini_parsed = parse_auction_notice(raw_text)
             gemini_parsed.raw_notice_url = parsed.raw_notice_url
             if not gemini_parsed.property_id:
                 gemini_parsed.property_id = parsed.property_id
             ai_insights = compute_ai_insights(gemini_parsed)
-            ai_insights["contentHash"]      = content_hash
+            # Strip internal fill flags before storing
+            fill_flags = ai_insights.pop("_fillFlags", {})
+            if fill_flags.get("hasAuctionDate"):  fill_auction_date += 1
+            if fill_flags.get("hasNoticeUrl"):    fill_notice_url += 1
+            if fill_flags.get("hasRera"):         fill_rera_registered += 1
+
+            ai_insights["contentHash"]      = chash
             ai_insights["areaSqft"]         = parsed.area_sqft
             ai_insights["builtUpAreaSqft"]  = parsed.built_up_area_sqft
             ai_insights["possessionType"]   = parsed.possession_type
@@ -468,34 +557,48 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
             ai_insights["propertySubType"]  = parsed.property_sub_type
             ai_insights["imageUrls"]        = parsed.image_urls[:5]
             ai_insights["source"]           = "baanknet"
+            ai_insights["discountPct"]      = parsed.discount_pct
+            ai_insights["discountConfidence"] = parsed.discount_confidence
             final_parsed = gemini_parsed
+            gemini_ok = True
         except Exception as ai_exc:
-            logger.warning(f"{label}: Gemini failed, using raw BaankNet data: {ai_exc}")
+            # --- DLQ: upsert raw BaankNet data with enrichment_status=FAILED ---
+            logger.warning(f"{label}: Gemini failed → DLQ upsert: {ai_exc}")
             final_parsed = parsed
+            final_parsed.enrichment_status = "FAILED"
             ai_insights = {
-                "summary": parsed.ai_summary,
-                "contentHash": content_hash,
-                "areaSqft": parsed.area_sqft,
-                "possessionType": parsed.possession_type,
-                "typeOfAction": parsed.type_of_action,
-                "propertySubType": parsed.property_sub_type,
-                "imageUrls": parsed.image_urls[:5],
-                "source": "baanknet",
-                "error": str(ai_exc),
+                "summary":            parsed.ai_summary,
+                "reraStatus":         parsed.rera_status,
+                "contentHash":        chash,
+                "areaSqft":           parsed.area_sqft,
+                "possessionType":     parsed.possession_type,
+                "typeOfAction":       parsed.type_of_action,
+                "propertySubType":    parsed.property_sub_type,
+                "imageUrls":          parsed.image_urls[:5],
+                "source":             "baanknet",
+                "enrichmentStatus":   "FAILED",
+                "enrichmentError":    str(ai_exc)[:300],
+                "discountPct":        parsed.discount_pct,
+                "discountConfidence": parsed.discount_confidence,
             }
+            # Count fill from deterministic fields
+            if parsed.auction_start_date:  fill_auction_date += 1
+            if parsed.raw_notice_url:      fill_notice_url += 1
+
+        total_processed += 1
 
         try:
             response = post_to_backend(
                 final_parsed, ai_insights,
                 source="BAANKNET",
-                content_hash=content_hash,
+                content_hash=chash,
                 raw_payload=raw_src,
             )
             if response.status_code == 201:
-                logger.info(f"{label} inserted")
+                logger.info(f"{label} inserted" + ("" if gemini_ok else " [DLQ]"))
                 inserted += 1
             elif response.status_code == 200:
-                logger.info(f"{label} updated")
+                logger.info(f"{label} updated" + ("" if gemini_ok else " [DLQ]"))
                 updated += 1
             elif response.status_code == 204:
                 logger.debug(f"{label} skipped (unchanged)")
@@ -507,10 +610,38 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
             logger.error(f"{label} POST failed: {post_exc}")
             failed += 1
 
-    final_status = "SUCCESS" if failed == 0 else ("PARTIAL" if inserted + updated > 0 else "FAILED")
-    close_ingestion_run(run_id, "BAANKNET", final_status,
-                         found, inserted, updated, skipped,
-                         run_error, seen_ids)
+    # --- Circuit breaker check before stale-listing sweep ---
+    last_healthy = _get_last_healthy_baanknet_count()
+    min_expected = max(_CIRCUIT_BREAKER_FLOOR, int(last_healthy * _CIRCUIT_BREAKER_THRESHOLD))
+    allow_stale_sweep = found >= min_expected
+    if not allow_stale_sweep:
+        logger.warning(
+            f"Circuit breaker: found={found} < min_expected={min_expected} "
+            f"(last_healthy={last_healthy}). Skipping stale-listing sweep. "
+            f"Run will be marked PARTIAL_ABORTED."
+        )
+
+    final_status = "PARTIAL_ABORTED" if not allow_stale_sweep else (
+        "SUCCESS" if failed == 0 else
+        ("PARTIAL" if inserted + updated > 0 else "FAILED")
+    )
+
+    fill_rates = {}
+    if total_processed > 0:
+        fill_rates = {
+            "auctionDateFillRate":  round(fill_auction_date  / total_processed, 3),
+            "noticeUrlFillRate":    round(fill_notice_url    / total_processed, 3),
+            "reraExtractRate":      round(fill_rera_registered / total_processed, 3),
+            "totalProcessed":       total_processed,
+        }
+        logger.info(f"Fill rates: {fill_rates}")
+
+    close_ingestion_run(
+        run_id, "BAANKNET", final_status,
+        found, inserted, updated, skipped, run_error,
+        seen_ids if allow_stale_sweep else [],   # empty list = no stale sweep
+        fill_rates=fill_rates,
+    )
     return inserted + updated, failed
 
 
@@ -577,7 +708,7 @@ def main() -> int:
         ibapi_status = "FAILED"
     close_ingestion_run(ibapi_run_id, "IBAPI", ibapi_status,
                          ibapi_found, ibapi_inserted, ibapi_updated, ibapi_skipped,
-                         ibapi_error, ibapi_seen_ids)
+                         ibapi_error, ibapi_seen_ids, fill_rates={})
     logger.info(f"ibapi.in: {ibapi_inserted} inserted, {ibapi_updated} updated, "
                 f"{ibapi_skipped} skipped, {ibapi_failed} failed")
 
