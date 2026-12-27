@@ -11,7 +11,8 @@ API discovered via Playwright MCP (2026-12-22):
   Response: { "data": { "data": [...], "total", "totalPages", "currentPage" } }
 
 District IDs  — Mumbai Suburban=396, Thane=410, Raigad=404
-Detail URL    — https://baanknet.com/property-listing/{propertyDetailId}
+Detail URL    — https://baanknet.com/property-detail/{id}/{sha1("/property-detail/{id}")}
+                (see detail_page_url)
 """
 
 from __future__ import annotations
@@ -164,6 +165,20 @@ def content_hash(src: dict) -> str:
         default=str,
     )
     return hashlib.sha256(fingerprint.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Public detail-page link
+# BaankNet's own frontend (getSecuredUrl / secureWindowOpen) builds the link as
+#   /property-detail/{id}/{sha1_hex("/property-detail/{id}")}
+# Without the SHA-1 segment the page loads without the property details.
+# ---------------------------------------------------------------------------
+def detail_page_url(property_detail_id) -> Optional[str]:
+    if property_detail_id in (None, ""):
+        return None
+    path = f"/property-detail/{property_detail_id}"
+    token = hashlib.sha1(path.encode()).hexdigest()
+    return f"{BASE_URL}{path}/{token}"
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +336,7 @@ def map_to_schema(src: dict) -> ParsedAuctionNotice:
         for p in photos
     ]
 
-    detail_url = f"{BASE_URL}/property-listing/{src.get('propertyDetailId')}"
+    detail_url = detail_page_url(src.get("propertyDetailId"))
 
     summary = (
         f"{src.get('propertyType', 'Property')} ({src.get('propertySubType', '') or ''}) "
@@ -346,7 +361,11 @@ def map_to_schema(src: dict) -> ParsedAuctionNotice:
         property_type       = prop_type,
         rera_status         = "NOT_FOUND_IN_NOTICE",   # BaankNet listing API has no RERA field
         rera_number         = None,
-        legal_encumbrances  = src.get("borrowerAddress"),
+        # BaankNet's listing API has no encumbrance field. borrowerAddress is an
+        # address (often the borrower's office, not the property), and storing it
+        # here made the risk score flag every listing as legally encumbered.
+        # The raw address stays in raw_payload.
+        legal_encumbrances  = None,
         ai_summary          = summary,
         enrichment_status   = "PENDING",
         area_sqft           = area,

@@ -186,7 +186,14 @@ class ParsedAuctionNotice(BaseModel):
         )
     )
     rera_number: Optional[str] = Field(default=None)
-    legal_encumbrances: Optional[str] = Field(default=None)
+    legal_encumbrances: Optional[str] = Field(
+        default=None,
+        description=(
+            "Only disputes, liens, litigation, court stays, society dues or other "
+            "encumbrances explicitly stated in the notice. Never an address. "
+            "null if none are stated."
+        ),
+    )
     ai_summary: str = Field(description="2-3 sentence plain-English buyer summary")
 
 
@@ -312,11 +319,16 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
     rationale_points = []
 
     rera_status = getattr(parsed, "rera_status", None)
+    # BaankNet records (they carry discount_confidence) come from a listing API
+    # that never publishes RERA, so "not found" means unknown, not unregistered.
+    rera_unavailable_from_source = hasattr(parsed, "discount_confidence")
     if rera_status == "REGISTERED":
         rationale_points.append("RERA registration verified")
     elif rera_status == "PARSE_FAILED":
         risk_index += 10
         rationale_points.append("RERA mentioned but number could not be extracted")
+    elif rera_unavailable_from_source:
+        rationale_points.append("RERA status not published by the source")
     else:
         risk_index += 20
         rationale_points.append("No RERA registration found in notice")
@@ -646,7 +658,7 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
             f"Locality: {parsed.locality}\n"
             f"Possession Type: {parsed.possession_type}\n"
             f"Type of Action: {parsed.type_of_action}\n"
-            f"Borrower Address: {(parsed.legal_encumbrances or '')[:200]}\n"
+            f"Borrower Address (not an encumbrance): {(raw_src.get('borrowerAddress') or '')[:200]}\n"
             f"Source: {parsed.raw_notice_url}\n"
         )
 
@@ -667,8 +679,11 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
                     parsed.ai_summary = g.ai_summary
                 parsed.rera_status = g.rera_status
                 parsed.rera_number = g.rera_number
-                if g.legal_encumbrances:
-                    parsed.legal_encumbrances = g.legal_encumbrances
+                # Guard against the model echoing the borrower address back.
+                addr = (raw_src.get("borrowerAddress") or "").strip().lower()
+                enc = (g.legal_encumbrances or "").strip()
+                if enc and not (addr and (enc.lower() in addr or addr in enc.lower())):
+                    parsed.legal_encumbrances = enc
                 if parsed.submarket == "UNKNOWN" and g.submarket != "UNKNOWN":
                     parsed.submarket = g.submarket
                 parsed.enrichment_status = "OK"
