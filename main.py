@@ -197,36 +197,71 @@ class ParsedAuctionNotice(BaseModel):
 
 
 # ---------------------------------------------------------------
-# 4. PARSE RAW TEXT WITH OPENAI STRUCTURED OUTPUTS
+# 4. PARSE RAW TEXT WITH GEMINI STRUCTURED OUTPUT
+#    - Transient errors (timeout / 5xx / rate limit): exponential backoff, max 3 tries.
+#    - Pydantic validation failure: exactly ONE repair retry that feeds the
+#      validation error back to the model. If that also fails, raise and let the
+#      caller send the record to the DLQ.
 # ---------------------------------------------------------------
+class EnrichmentError(RuntimeError):
+    """Gemini could not produce a valid ParsedAuctionNotice."""
+
+
 def parse_auction_notice(raw_text: str) -> ParsedAuctionNotice:
     import time
-    logger.info("Parsing raw auction notice via Gemini structured outputs...")
-    prompt = (
+    from pydantic import ValidationError
+
+    base_prompt = (
         "You are a real-estate legal document parser specializing in Indian bank "
-        "SARFAESI e-auction notices for Mumbai properties. Extract structured data "
-        "precisely. Convert all dates to ISO-8601. Normalize the locality name and "
-        "classify the correct Mumbai submarket. If a value is genuinely absent, "
-        f"return null rather than guessing.\n\nReturn JSON matching this schema: "
+        "SARFAESI e-auction notices for Mumbai Metropolitan Region properties. "
+        "Extract structured data precisely. Convert all dates to ISO-8601. "
+        "Title-case the locality. Classify the MMR submarket, using UNKNOWN when "
+        "unsure. For rera_status use REGISTERED only if a RERA number is present, "
+        "NOT_FOUND_IN_NOTICE if RERA is not mentioned, PARSE_FAILED if mentioned but "
+        "unreadable. If a value is genuinely absent, return null rather than guessing."
+        f"\n\nReturn JSON matching this schema: "
         f"{json.dumps(ParsedAuctionNotice.model_json_schema())}\n\nNotice:\n{raw_text}"
     )
-    for attempt in range(4):
+
+    def _call(prompt: str) -> str:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model="gemini-3.6-flash",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ParsedAuctionNotice,
+                    ),
+                )
+                return response.text
+            except Exception as e:  # network / quota / timeout
+                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                    raise EnrichmentError(f"Gemini quota exhausted: {e}") from e
+                last_exc = e
+                wait = 2 ** attempt
+                logger.warning(f"Gemini call attempt {attempt + 1} failed ({e}); retry in {wait}s")
+                time.sleep(wait)
+        raise EnrichmentError(f"Gemini unavailable after 3 attempts: {last_exc}")
+
+    text = _call(base_prompt)
+    try:
+        return ParsedAuctionNotice.model_validate_json(text)
+    except ValidationError as ve:
+        logger.warning(f"Gemini output failed validation, one repair retry: {str(ve)[:200]}")
+        repair = (
+            base_prompt
+            + "\n\nYour previous answer was invalid JSON for the schema:\n"
+            + text[:1500]
+            + "\n\nValidation errors:\n" + str(ve)[:1000]
+            + "\n\nReturn corrected JSON only."
+        )
+        text2 = _call(repair)
         try:
-            response = client.models.generate_content(
-                model="gemini-3.6-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ParsedAuctionNotice,
-                ),
-            )
-            return ParsedAuctionNotice.model_validate_json(response.text)
-        except Exception as e:
-            if attempt == 3:
-                raise
-            wait = 2 ** attempt
-            logger.warning(f"Gemini attempt {attempt + 1} failed ({e}), retrying in {wait}s...")
-            time.sleep(wait)
+            return ParsedAuctionNotice.model_validate_json(text2)
+        except ValidationError as ve2:
+            raise EnrichmentError(f"Validation failed after repair retry: {str(ve2)[:300]}") from ve2
 
 
 # ---------------------------------------------------------------
@@ -246,7 +281,12 @@ def compute_ai_insights(parsed: ParsedAuctionNotice) -> dict:
     area_sqft = getattr(parsed, "area_sqft", None)
     discount_pct: Optional[float] = None
     discount_confidence = "NONE"
-    if area_sqft and area_sqft > 0 and parsed.property_type not in ("AGRICULTURAL", "INDUSTRIAL", "OTHERS"):
+    if hasattr(parsed, "discount_confidence"):
+        # BaankNet record: the scraper already computed a guardrailed discount
+        # (plausibility checks + [-50%, +90%] window). Never recompute it here.
+        discount_pct = parsed.discount_pct
+        discount_confidence = parsed.discount_confidence
+    elif area_sqft and area_sqft > 0 and parsed.property_type not in ("AGRICULTURAL", "INDUSTRIAL", "OTHERS"):
         from scrapers.baanknet_scraper import _MARKET_RATES, _DISCOUNT_LOW_THRESHOLD, _DISCOUNT_HIGH_THRESHOLD
         rate = None
         best_len = 0
@@ -375,8 +415,12 @@ def post_to_backend(
         # Descriptive
         "possessionType":    possession_type,
         "typeOfAction":      type_of_action,
-        "reraRegistered":    parsed.rera_registered if parsed else None,
+        "reraStatus":        getattr(parsed, "rera_status", None) if parsed else None,
+        "reraRegistered":    (getattr(parsed, "rera_status", None) == "REGISTERED") if parsed else None,
         "reraNumber":        parsed.rera_number if parsed else None,
+        "enrichmentStatus":  getattr(parsed, "enrichment_status", "OK") if parsed else "FAILED",
+        "discountPct":       getattr(parsed, "discount_pct", None) if parsed else None,
+        "discountConfidence": getattr(parsed, "discount_confidence", None) if parsed else None,
         "borrowerName":      borrower_name,
         "legalEncumbrances": parsed.legal_encumbrances if parsed else None,
         "rawNoticeUrl":      parsed.raw_notice_url if parsed else None,
@@ -450,20 +494,60 @@ def close_ingestion_run(run_id: Optional[str], source: str, status: str,
 
 
 # ---------------------------------------------------------------
+# DEAD-LETTER QUEUE helpers (backend table: failed_enrichments)
+# ---------------------------------------------------------------
+def _internal_headers() -> dict:
+    return {"Content-Type": "application/json", "X-Internal-Secret": INTERNAL_AUTH_SECRET}
+
+
+def dlq_record_failure(source: str, property_id: Optional[str], raw_src: dict, error: str) -> None:
+    """Park a failed enrichment. Never raises: DLQ trouble must not break ingestion."""
+    if not property_id:
+        return
+    try:
+        with httpx.Client(timeout=15.0) as c:
+            c.post(f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/failed-enrichments",
+                   headers=_internal_headers(),
+                   content=json.dumps({"source": source, "sourcePropertyId": property_id,
+                                       "rawPayload": raw_src, "errorMessage": error[:1000]},
+                                      default=str))
+    except Exception as e:
+        logger.warning(f"DLQ write failed for {property_id}: {e}")
+
+
+def dlq_fetch_pending(source: str) -> list[dict]:
+    """Unresolved DLQ entries (retry_count < 5), each with the stored raw payload."""
+    try:
+        with httpx.Client(timeout=15.0) as c:
+            r = c.get(f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/failed-enrichments",
+                      params={"source": source}, headers=_internal_headers())
+        if r.status_code == 200:
+            return r.json()
+    except Exception as e:
+        logger.warning(f"DLQ fetch failed: {e}")
+    return []
+
+
+# ---------------------------------------------------------------
 # BAANKNET PIPELINE
 # ---------------------------------------------------------------
 
-# Circuit breaker: refuse to run the stale-listing sweep if this run looks
-# like a partial scrape. Floor = 300 listings; threshold = 70% of last run.
+# Circuit breaker for the stale-listing sweep. The sweep marks every listing
+# NOT in seen_ids as missing, so it is only safe after a complete scan:
+#   - every district paginated to its last page, and
+#   - scanned >= max(FLOOR, THRESHOLD * last healthy scan).
 _CIRCUIT_BREAKER_FLOOR       = 300
 _CIRCUIT_BREAKER_THRESHOLD   = 0.70
 
+# Gemini budget per run. On the first run after a hash-definition change every
+# listing looks changed, so this cap stops one run from spending the whole
+# quota. Listings over the cap are stored with deterministic fields only and
+# picked up by later runs.
+MAX_ENRICHMENTS_PER_RUN = int(os.getenv("MAX_ENRICHMENTS_PER_RUN", "100"))
+
 
 def _get_last_healthy_baanknet_count() -> int:
-    """
-    Read the records_found value from the most recent SUCCESS BaankNet run.
-    Returns 0 if none exists (first run — circuit breaker stays open).
-    """
+    """records_found of the most recent SUCCESS BaankNet run (0 if none)."""
     try:
         url = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/ingestion-runs/last-healthy?source=BAANKNET"
         with httpx.Client(timeout=10.0) as c:
@@ -475,9 +559,45 @@ def _get_last_healthy_baanknet_count() -> int:
     return 0
 
 
+def _get_known_hashes(source: str) -> set[str]:
+    """Content hashes already stored for this source. Listings whose hash is in
+    this set are unchanged and skip both Gemini and the POST."""
+    try:
+        url = f"{SPRING_BACKEND_URL.rstrip('/')}/api/v1/internal/source-records/hashes"
+        with httpx.Client(timeout=30.0) as c:
+            resp = c.get(url, params={"source": source},
+                         headers={"X-Internal-Secret": INTERNAL_AUTH_SECRET})
+        if resp.status_code == 200:
+            hashes = {h for h in resp.json() if h}
+            logger.info(f"Loaded {len(hashes)} known content hashes for {source}")
+            return hashes
+        logger.warning(f"Known-hash lookup returned HTTP {resp.status_code}; treating all listings as changed")
+    except Exception as e:
+        logger.warning(f"Known-hash lookup failed ({e}); treating all listings as changed")
+    return set()
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "429" in text or "RESOURCE_EXHAUSTED" in text or "quota" in text.lower()
+
+
+def _sweep_decision(scan: dict, last_healthy: int) -> tuple[bool, str]:
+    """Return (allow_sweep, reason). Pure function so it can be unit-tested."""
+    scanned = scan.get("scanned", 0)
+    if not scan.get("complete"):
+        incomplete = [n for n, d in scan.get("per_district", {}).items() if not d["complete"]]
+        return False, f"scan incomplete for {incomplete or 'unknown districts'}"
+    min_expected = max(_CIRCUIT_BREAKER_FLOOR, int(last_healthy * _CIRCUIT_BREAKER_THRESHOLD))
+    if scanned < min_expected:
+        return False, (f"scanned={scanned} < min_expected={min_expected} "
+                       f"(floor={_CIRCUIT_BREAKER_FLOOR}, last_healthy={last_healthy})")
+    return True, f"scanned={scanned} >= min_expected={min_expected}"
+
+
 def _run_baanknet_pipeline() -> tuple[int, int]:
     """
-    Scrape BaankNet MMR, enrich with Gemini, POST to backend.
+    Scrape BaankNet MMR, enrich changed listings with Gemini, POST to backend.
     Returns (success_count, failed_count).
     """
     from scrapers.baanknet_scraper import BaankNetScraper
@@ -485,41 +605,35 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
     run_id = open_ingestion_run("BAANKNET")
     logger.info(f"--- BaankNet MMR scraper starting (run_id={run_id}) ---")
 
-    found = inserted = updated = skipped = failed = 0
-    seen_ids: list[str] = []
+    inserted = updated = skipped = failed = 0
     run_error: Optional[str] = None
+    total_processed = fill_auction_date = fill_notice_url = fill_rera_registered = 0
 
-    # --- Fill-rate accumulators (reported in close_ingestion_run) ---
-    total_processed          = 0
-    fill_auction_date        = 0
-    fill_notice_url          = 0
-    fill_rera_registered     = 0
+    # Item 4: load stored hashes so unchanged listings skip Gemini entirely.
+    known_hashes = _get_known_hashes("BAANKNET")
 
     try:
         with BaankNetScraper() as scraper:
-            results = scraper.fetch_mmr_listings(max_per_district=50)
-        found = len(results)
+            results = scraper.fetch_mmr_listings(max_per_district=None,
+                                                 known_hashes=known_hashes)
+            scan = scraper.last_scan
     except Exception as exc:
         run_error = str(exc)
         logger.error(f"BaankNet fetch failed: {exc}")
-        close_ingestion_run(run_id, "BAANKNET", "FAILED", 0, 0, 0, 0, run_error, [],
-                            fill_rates={})
+        close_ingestion_run(run_id, "BAANKNET", "FAILED", 0, 0, 0, 0, run_error, [], fill_rates={})
         return 0, 0
 
-    if not results:
-        logger.info("BaankNet: no new or changed listings this run.")
-        close_ingestion_run(run_id, "BAANKNET", "SUCCESS", 0, 0, 0, 0, None, [],
-                            fill_rates={})
-        return 0, 0
+    scanned = scan["scanned"]
+    skipped = scan["unchanged"]
+    logger.info(f"BaankNet: scanned {scanned}, unchanged {skipped}, "
+                f"new/changed {len(results)}, complete={scan['complete']}")
 
-    logger.info(f"BaankNet: {found} new/changed listings to process")
+    gemini_disabled = False
+    enrichments_used = 0
 
     for i, (parsed, chash, raw_src) in enumerate(results):
-        label = f"BaankNet {i+1}/{found} [{parsed.property_id}]"
-        if parsed.property_id:
-            seen_ids.append(parsed.property_id)
+        label = f"BaankNet {i+1}/{len(results)} [{parsed.property_id}]"
 
-        # Build enrichment text for Gemini
         raw_text = (
             f"Property ID: {parsed.property_id}\n"
             f"Bank Name: {parsed.bank_name}\n"
@@ -536,72 +650,76 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
             f"Source: {parsed.raw_notice_url}\n"
         )
 
-        gemini_ok = False
-        try:
-            gemini_parsed = parse_auction_notice(raw_text)
-            gemini_parsed.raw_notice_url = parsed.raw_notice_url
-            if not gemini_parsed.property_id:
-                gemini_parsed.property_id = parsed.property_id
-            ai_insights = compute_ai_insights(gemini_parsed)
-            # Strip internal fill flags before storing
-            fill_flags = ai_insights.pop("_fillFlags", {})
-            if fill_flags.get("hasAuctionDate"):  fill_auction_date += 1
-            if fill_flags.get("hasNoticeUrl"):    fill_notice_url += 1
-            if fill_flags.get("hasRera"):         fill_rera_registered += 1
+        enriched = False
+        skip_reason = None
+        if gemini_disabled:
+            skip_reason = "gemini quota exhausted earlier in this run"
+        elif enrichments_used >= MAX_ENRICHMENTS_PER_RUN:
+            skip_reason = f"MAX_ENRICHMENTS_PER_RUN={MAX_ENRICHMENTS_PER_RUN} reached"
 
-            ai_insights["contentHash"]      = chash
-            ai_insights["areaSqft"]         = parsed.area_sqft
-            ai_insights["builtUpAreaSqft"]  = parsed.built_up_area_sqft
-            ai_insights["possessionType"]   = parsed.possession_type
-            ai_insights["typeOfAction"]     = parsed.type_of_action
-            ai_insights["propertySubType"]  = parsed.property_sub_type
-            ai_insights["imageUrls"]        = parsed.image_urls[:5]
-            ai_insights["source"]           = "baanknet"
-            ai_insights["discountPct"]      = parsed.discount_pct
-            ai_insights["discountConfidence"] = parsed.discount_confidence
-            final_parsed = gemini_parsed
-            gemini_ok = True
-        except Exception as ai_exc:
-            # --- DLQ: upsert raw BaankNet data with enrichment_status=FAILED ---
-            logger.warning(f"{label}: Gemini failed → DLQ upsert: {ai_exc}")
-            final_parsed = parsed
-            final_parsed.enrichment_status = "FAILED"
-            ai_insights = {
-                "summary":            parsed.ai_summary,
-                "reraStatus":         parsed.rera_status,
-                "contentHash":        chash,
-                "areaSqft":           parsed.area_sqft,
-                "possessionType":     parsed.possession_type,
-                "typeOfAction":       parsed.type_of_action,
-                "propertySubType":    parsed.property_sub_type,
-                "imageUrls":          parsed.image_urls[:5],
-                "source":             "baanknet",
-                "enrichmentStatus":   "FAILED",
-                "enrichmentError":    str(ai_exc)[:300],
-                "discountPct":        parsed.discount_pct,
-                "discountConfidence": parsed.discount_confidence,
-            }
-            # Count fill from deterministic fields
-            if parsed.auction_start_date:  fill_auction_date += 1
-            if parsed.raw_notice_url:      fill_notice_url += 1
+        if skip_reason is None:
+            enrichments_used += 1
+            try:
+                g = parse_auction_notice(raw_text)
+                # Deterministic-first merge: Gemini only adds narrative, RERA and
+                # legal text, and a submarket only when ours is UNKNOWN.
+                if g.ai_summary:
+                    parsed.ai_summary = g.ai_summary
+                parsed.rera_status = g.rera_status
+                parsed.rera_number = g.rera_number
+                if g.legal_encumbrances:
+                    parsed.legal_encumbrances = g.legal_encumbrances
+                if parsed.submarket == "UNKNOWN" and g.submarket != "UNKNOWN":
+                    parsed.submarket = g.submarket
+                parsed.enrichment_status = "OK"
+                enriched = True
+            except Exception as ai_exc:
+                if _is_quota_error(ai_exc):
+                    gemini_disabled = True
+                    logger.error(f"{label}: Gemini quota exhausted; skipping Gemini for the rest of this run")
+                    skip_reason = "gemini quota exhausted"
+                else:
+                    logger.warning(f"{label}: enrichment failed -> DLQ: {ai_exc}")
+                    dlq_record_failure("BAANKNET", parsed.property_id, raw_src, str(ai_exc))
+                    skip_reason = f"enrichment failed: {str(ai_exc)[:120]}"
 
+        if not enriched:
+            parsed.enrichment_status = "FAILED" if skip_reason and "failed" in skip_reason else "PENDING"
+
+        ai_insights = compute_ai_insights(parsed)
+        fill_flags = ai_insights.pop("_fillFlags", {})
+        fill_auction_date    += bool(fill_flags.get("hasAuctionDate"))
+        fill_notice_url      += bool(fill_flags.get("hasNoticeUrl"))
+        fill_rera_registered += bool(fill_flags.get("hasRera"))
         total_processed += 1
 
+        ai_insights.update({
+            "areaSqft":         parsed.area_sqft,
+            "builtUpAreaSqft":  parsed.built_up_area_sqft,
+            "possessionType":   parsed.possession_type,
+            "typeOfAction":     parsed.type_of_action,
+            "propertySubType":  parsed.property_sub_type,
+            "imageUrls":        parsed.image_urls[:5],
+            "source":           "baanknet",
+            "enrichmentStatus": parsed.enrichment_status,
+        })
+        if skip_reason:
+            ai_insights["enrichmentSkipReason"] = skip_reason
+
+        # Only store the hash once the listing is enriched. An unenriched listing
+        # keeps a NULL hash, never matches known_hashes, and is retried next run
+        # without any extra queue.
+        stored_hash = chash if enriched else None
+        ai_insights["contentHash"] = stored_hash
+
         try:
-            response = post_to_backend(
-                final_parsed, ai_insights,
-                source="BAANKNET",
-                content_hash=chash,
-                raw_payload=raw_src,
-            )
+            response = post_to_backend(parsed, ai_insights, source="BAANKNET",
+                                       content_hash=stored_hash, raw_payload=raw_src)
             if response.status_code == 201:
-                logger.info(f"{label} inserted" + ("" if gemini_ok else " [DLQ]"))
                 inserted += 1
             elif response.status_code == 200:
-                logger.info(f"{label} updated" + ("" if gemini_ok else " [DLQ]"))
                 updated += 1
             elif response.status_code == 204:
-                logger.debug(f"{label} skipped (unchanged)")
                 skipped += 1
             else:
                 logger.error(f"{label} failed ({response.status_code}): {response.text[:200]}")
@@ -610,36 +728,34 @@ def _run_baanknet_pipeline() -> tuple[int, int]:
             logger.error(f"{label} POST failed: {post_exc}")
             failed += 1
 
-    # --- Circuit breaker check before stale-listing sweep ---
+    # Item 3: circuit breaker before the stale-listing sweep.
     last_healthy = _get_last_healthy_baanknet_count()
-    min_expected = max(_CIRCUIT_BREAKER_FLOOR, int(last_healthy * _CIRCUIT_BREAKER_THRESHOLD))
-    allow_stale_sweep = found >= min_expected
-    if not allow_stale_sweep:
-        logger.warning(
-            f"Circuit breaker: found={found} < min_expected={min_expected} "
-            f"(last_healthy={last_healthy}). Skipping stale-listing sweep. "
-            f"Run will be marked PARTIAL_ABORTED."
-        )
-
-    final_status = "PARTIAL_ABORTED" if not allow_stale_sweep else (
-        "SUCCESS" if failed == 0 else
-        ("PARTIAL" if inserted + updated > 0 else "FAILED")
-    )
+    allow_sweep, reason = _sweep_decision(scan, last_healthy)
+    if allow_sweep:
+        logger.info(f"Stale-listing sweep allowed: {reason}")
+        final_status = "SUCCESS" if failed == 0 else (
+            "PARTIAL" if inserted + updated > 0 else "FAILED")
+    else:
+        logger.warning(f"Circuit breaker tripped, stale-listing sweep skipped: {reason}")
+        final_status = "PARTIAL_ABORTED"
+        run_error = (run_error + "; " if run_error else "") + f"sweep skipped: {reason}"
 
     fill_rates = {}
-    if total_processed > 0:
+    if total_processed:
         fill_rates = {
-            "auctionDateFillRate":  round(fill_auction_date  / total_processed, 3),
-            "noticeUrlFillRate":    round(fill_notice_url    / total_processed, 3),
-            "reraExtractRate":      round(fill_rera_registered / total_processed, 3),
-            "totalProcessed":       total_processed,
+            "auctionDateFillRate": round(fill_auction_date / total_processed, 3),
+            "noticeUrlFillRate":   round(fill_notice_url / total_processed, 3),
+            "reraExtractRate":     round(fill_rera_registered / total_processed, 3),
+            "totalProcessed":      total_processed,
         }
         logger.info(f"Fill rates: {fill_rates}")
+    logger.info(f"Gemini calls this run: {enrichments_used} (cap {MAX_ENRICHMENTS_PER_RUN}), "
+                f"quota_exhausted={gemini_disabled}")
 
     close_ingestion_run(
         run_id, "BAANKNET", final_status,
-        found, inserted, updated, skipped, run_error,
-        seen_ids if allow_stale_sweep else [],   # empty list = no stale sweep
+        scanned, inserted, updated, skipped, run_error,
+        scan["seen_ids"] if allow_sweep else [],
         fill_rates=fill_rates,
     )
     return inserted + updated, failed

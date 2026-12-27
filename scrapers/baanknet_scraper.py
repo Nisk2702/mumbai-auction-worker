@@ -49,7 +49,10 @@ MMR_DISTRICTS: dict[str, int] = {
 }
 
 PAGE_SIZE              = 10
-MAX_PAGES_PER_DISTRICT = 50     # hard cap: 500 listings per district per run
+# Hard cap per district. Mumbai Suburban alone had 1,030 listings (103 pages)
+# in Dec 2026, so the cap must sit well above that: a district that hits the
+# cap is reported as incomplete and blocks the stale-listing sweep.
+MAX_PAGES_PER_DISTRICT = 300
 REQUEST_DELAY_MIN_S    = 0.8
 REQUEST_DELAY_MAX_S    = 1.8
 
@@ -219,6 +222,9 @@ _MARKET_RATES: dict[str, float] = {
 }
 _DISCOUNT_LOW_THRESHOLD  = -50.0
 _DISCOUNT_HIGH_THRESHOLD  = 90.0
+_DISCOUNT_WARN_ABS        = 80.0      # log a data-quality warning above this
+_MIN_PLAUSIBLE_RESERVE    = 100_000   # Rs 1 lakh
+_MIN_PLAUSIBLE_AREA_SQFT  = 100.0
 
 def _compute_discount(
     locality: str,
@@ -233,6 +239,15 @@ def _compute_discount(
     # No benchmark possible without area
     if not area_sqft or area_sqft <= 0:
         return None, "NONE"
+
+    # Implausible source data (seen live: reserve = Rs 0 / Rs 1, area = 1-71 sq ft
+    # on flats). A benchmark built on these is meaningless.
+    if reserve_price < _MIN_PLAUSIBLE_RESERVE or area_sqft < _MIN_PLAUSIBLE_AREA_SQFT:
+        logger.warning(
+            f"Implausible inputs for discount: {locality} reserve=₹{reserve_price:,} "
+            f"area={area_sqft}sqft → discount_pct=NULL"
+        )
+        return None, "LOW"
 
     # Agricultural / industrial have poor per-sqft comps
     if property_type in ("AGRICULTURAL", "INDUSTRIAL", "OTHERS"):
@@ -255,6 +270,12 @@ def _compute_discount(
         return None, "NONE"
 
     pct = round((market_value - reserve_price) / market_value * 100, 2)
+
+    if abs(pct) > _DISCOUNT_WARN_ABS:
+        logger.warning(
+            f"DATA-QUALITY: |discount| > {_DISCOUNT_WARN_ABS:.0f}% for {locality}: "
+            f"{pct:.1f}% (reserve=₹{reserve_price:,}, area={area_sqft}sqft)"
+        )
 
     # Guardrail: extreme values → low confidence, store NULL
     if pct < _DISCOUNT_LOW_THRESHOLD or pct > _DISCOUNT_HIGH_THRESHOLD:
@@ -363,6 +384,7 @@ class BaankNetScraper:
             headers=_HEADERS,
             follow_redirects=True,
         )
+        self.last_scan: dict = {}
 
     def _fetch_page(self, district_id: int, page: int) -> tuple[list[dict], int]:
         payload = {
@@ -387,32 +409,59 @@ class BaankNetScraper:
 
     def fetch_mmr_listings(
         self,
-        max_per_district: int = 200,
+        max_per_district: int | None = None,
         known_hashes: set[str] | None = None,
     ) -> list[tuple[ParsedAuctionNotice, str, dict]]:
+        """
+        Returns (parsed, content_hash, raw_source) for NEW or CHANGED listings only.
+        Listings whose hash is in known_hashes are skipped (no Gemini call).
+
+        Scan statistics for the run are left in self.last_scan:
+          scanned   - every listing seen, changed or not
+          seen_ids  - source property IDs of every listing seen
+          complete  - True only if every district was paginated to its last page
+          per_district - {name: {"scanned", "total_pages", "complete"}}
+        The stale-listing sweep must only use seen_ids when complete is True.
+
+        max_per_district=None scans each district fully (up to
+        MAX_PAGES_PER_DISTRICT). Any smaller cap makes the scan incomplete.
+        """
         known_hashes = known_hashes or set()
         results: list[tuple[ParsedAuctionNotice, str, dict]] = []
+        seen_ids: list[str] = []
+        unchanged = 0
+        per_district: dict[str, dict] = {}
 
         for district_name, district_id in MMR_DISTRICTS.items():
             logger.info(f"Fetching {district_name} (districtId={district_id})…")
             page = 1
             fetched = 0
             total_pages = 1
+            complete = False
 
-            while page <= total_pages and fetched < max_per_district:
+            while True:
+                if max_per_district is not None and fetched >= max_per_district:
+                    break
+                if page > MAX_PAGES_PER_DISTRICT:
+                    logger.warning(f"  {district_name}: hit MAX_PAGES_PER_DISTRICT={MAX_PAGES_PER_DISTRICT}")
+                    break
                 try:
                     sources, total_pages = self._fetch_page(district_id, page)
-                except httpx.HTTPError as e:
-                    logger.error(f"  page {page} HTTP error: {e}")
+                except (httpx.HTTPError, ValueError) as e:
+                    logger.error(f"  page {page} error: {e}")
                     break
 
                 if not sources:
+                    complete = True   # ran past the last page
                     break
 
                 for src in sources:
+                    sid = src.get("propertyUniqueId") or str(src.get("propertyDetailId", ""))
+                    if sid:
+                        seen_ids.append(sid)
                     h = content_hash(src)
                     if h in known_hashes:
-                        logger.debug(f"  Skip unchanged {src.get('propertyDetailId')}")
+                        unchanged += 1
                         continue
                     try:
                         parsed = map_to_schema(src)
@@ -421,20 +470,28 @@ class BaankNetScraper:
                         logger.warning(f"  Mapping failed for {src.get('propertyDetailId')}: {exc}")
 
                 fetched += len(sources)
-                cap = min(total_pages, max(1, max_per_district // PAGE_SIZE))
-                logger.info(
-                    f"  page {page}/{cap} — {fetched} fetched, "
-                    f"{len(results)} new/changed so far"
-                )
-                if page < min(total_pages, MAX_PAGES_PER_DISTRICT):
-                    time.sleep(random.uniform(REQUEST_DELAY_MIN_S, REQUEST_DELAY_MAX_S))
+                if page % 10 == 0 or page >= total_pages:
+                    logger.info(f"  page {page}/{total_pages} — {fetched} scanned, "
+                                f"{len(results)} new/changed so far")
+                if page >= total_pages:
+                    complete = True
+                    break
+                time.sleep(random.uniform(REQUEST_DELAY_MIN_S, REQUEST_DELAY_MAX_S))
                 page += 1
 
-            logger.info(
-                f"  {district_name} done: {fetched} scanned, "
-                f"{len(results)} queued for enrichment"
-            )
+            per_district[district_name] = {
+                "scanned": fetched, "total_pages": total_pages, "complete": complete,
+            }
+            logger.info(f"  {district_name} done: {fetched} scanned, "
+                        f"complete={complete}, {len(results)} queued so far")
 
+        self.last_scan = {
+            "scanned": len(seen_ids),
+            "seen_ids": seen_ids,
+            "unchanged": unchanged,
+            "complete": all(d["complete"] for d in per_district.values()),
+            "per_district": per_district,
+        }
         return results
 
     def close(self):
